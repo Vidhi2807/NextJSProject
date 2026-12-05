@@ -16,17 +16,11 @@ const cached: MongooseCache = global.mongooseCache ?? {
 
 global.mongooseCache = cached;
 
-/**
- * Connects to MongoDB Atlas using Mongoose with global connection caching
- * so serverless Next.js route handlers reuse connections efficiently.
- */
 export async function connectDB(): Promise<Mongoose> {
-  const MONGODB_URI = process.env.MONGODB_URI;
+  const mongoUri = process.env.MONGODB_URI;
 
-  if (!MONGODB_URI) {
-    throw new Error(
-      "MONGODB_URI is not defined. Please add your MongoDB Atlas connection string to .env.local or deployment environment variables."
-    );
+  if (!mongoUri) {
+    throw new Error("MONGODB_URI is missing. Add it to your .env.local file.");
   }
 
   if (cached.conn) {
@@ -34,13 +28,9 @@ export async function connectDB(): Promise<Mongoose> {
   }
 
   if (!cached.promise) {
-    cached.promise = mongoose
-      .connect(MONGODB_URI, {
-        bufferCommands: false,
-        maxPoolSize: 10,
-        serverSelectionTimeoutMS: 8000,
-      })
-      .then((mongooseInstance) => mongooseInstance);
+    cached.promise = mongoose.connect(mongoUri, {
+      bufferCommands: false,
+    });
   }
 
   try {

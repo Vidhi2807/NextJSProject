@@ -1,160 +1,144 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { connectDB } from "@/lib/db";
-import { ok, fail } from "@/lib/api-response";
-import { bookingCreateSchema } from "@/lib/validators";
-import {
-  checkResourceAvailability,
-  generateBookingReference,
-  validateBookingWindow,
-} from "@/lib/availability";
 import Booking from "@/models/Booking";
 import Resource from "@/models/Resource";
-import UsageHistory from "@/models/UsageHistory";
 
+// GET /api/bookings - Fetch all bookings (optional status filter)
 export async function GET(request: NextRequest) {
   try {
     await connectDB();
     const { searchParams } = new URL(request.url);
     const status = searchParams.get("status")?.trim() || "";
-    const resourceId = searchParams.get("resource")?.trim() || "";
-    const search = searchParams.get("search")?.trim() || "";
-    const from = searchParams.get("from")?.trim() || "";
-    const to = searchParams.get("to")?.trim() || "";
 
-    const filter: Record<string, unknown> = {};
-
+    const query: Record<string, unknown> = {};
     if (status && status !== "All") {
-      filter.status = status;
+      query.status = status;
     }
 
-    if (resourceId && mongoose.Types.ObjectId.isValid(resourceId)) {
-      filter.resource = new mongoose.Types.ObjectId(resourceId);
-    }
-
-    if (from || to) {
-      const fromDate = from ? new Date(from) : null;
-      const toDate = to ? new Date(to) : null;
-      if (fromDate && !Number.isNaN(fromDate.getTime()) && toDate && !Number.isNaN(toDate.getTime())) {
-        filter.startDate = { $lte: toDate };
-        filter.endDate = { $gte: fromDate };
-      } else if (fromDate && !Number.isNaN(fromDate.getTime())) {
-        filter.endDate = { $gte: fromDate };
-      } else if (toDate && !Number.isNaN(toDate.getTime())) {
-        filter.startDate = { $lte: toDate };
-      }
-    }
-
-    if (search) {
-      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-      filter.$or = [
-        { bookingReference: regex },
-        { requesterName: regex },
-        { requesterEmail: regex },
-        { department: regex },
-        { purpose: regex },
-      ];
-    }
-
-    const bookings = await Booking.find(filter)
-      .populate("resource", "name resourceCode category location image totalQuantity availableQuantity status")
+    const bookings = await Booking.find(query)
+      .populate("resource", "name category location image quantity availabilityStatus")
       .sort({ createdAt: -1 })
       .lean();
 
-    return ok(bookings);
+    return NextResponse.json({ success: true, data: bookings });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to fetch bookings";
-    return fail(message, 500);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
 
+// POST /api/bookings - Create a new booking with date & quantity validation
 export async function POST(request: NextRequest) {
   try {
     await connectDB();
     const body = await request.json();
-    const parsed = bookingCreateSchema.safeParse(body);
 
-    if (!parsed.success) {
-      return fail(parsed.error.issues[0]?.message || "Invalid booking request", 400, parsed.error.flatten());
-    }
+    const resourceId = String(body.resource || "").trim();
+    const studentName = String(body.studentName || "").trim();
+    const purpose = String(body.purpose || "").trim();
+    const quantity = Number(body.quantity ?? 1);
+    const bookingDateStr = String(body.bookingDate || "").trim();
+    const returnDateStr = String(body.returnDate || "").trim();
 
-    const data = parsed.data;
-    if (!mongoose.Types.ObjectId.isValid(data.resource)) {
-      return fail("Invalid resource selected.", 400);
-    }
-
-    const resource = await Resource.findById(data.resource).lean();
-    if (!resource) {
-      return fail("Selected resource does not exist.", 404);
-    }
-
-    const windowCheck = validateBookingWindow(
-      data.startDate,
-      data.endDate,
-      data.startTime,
-      data.endTime
-    );
-    if (!windowCheck.valid) {
-      return fail(windowCheck.error || "Invalid booking dates", 400);
-    }
-
-    const availability = await checkResourceAvailability(
-      data.resource,
-      data.startDate,
-      data.endDate,
-      data.startTime,
-      data.endTime,
-      data.quantity
-    );
-
-    if (!availability.canBook) {
-      return fail(
-        availability.reason || "Requested quantity is unavailable for the selected dates.",
-        409,
-        { availability }
+    if (!resourceId || !studentName || !purpose || !bookingDateStr || !returnDateStr) {
+      return NextResponse.json(
+        { success: false, error: "All booking fields are required." },
+        { status: 400 }
       );
     }
 
-    let bookingReference = generateBookingReference();
-    while (await Booking.exists({ bookingReference })) {
-      bookingReference = generateBookingReference();
+    if (!mongoose.Types.ObjectId.isValid(resourceId)) {
+      return NextResponse.json({ success: false, error: "Invalid resource selected." }, { status: 400 });
+    }
+
+    const bookingDate = new Date(bookingDateStr);
+    const returnDate = new Date(returnDateStr);
+
+    if (Number.isNaN(bookingDate.getTime()) || Number.isNaN(returnDate.getTime())) {
+      return NextResponse.json({ success: false, error: "Invalid booking dates." }, { status: 400 });
+    }
+
+    if (returnDate < bookingDate) {
+      return NextResponse.json(
+        { success: false, error: "Return date cannot be earlier than booking date." },
+        { status: 400 }
+      );
+    }
+
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      return NextResponse.json(
+        { success: false, error: "Requested quantity must be at least 1." },
+        { status: 400 }
+      );
+    }
+
+    const resource = await Resource.findById(resourceId).lean();
+    if (!resource) {
+      return NextResponse.json({ success: false, error: "Selected resource not found." }, { status: 404 });
+    }
+
+    if (resource.availabilityStatus === "Unavailable") {
+      return NextResponse.json(
+        { success: false, error: "This resource is currently marked Unavailable." },
+        { status: 400 }
+      );
+    }
+
+    if (quantity > resource.quantity) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Requested quantity (${quantity}) exceeds available stock (${resource.quantity}).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    // Check overlapping Approved bookings for the selected date range
+    const overlappingApproved = await Booking.find({
+      resource: resourceId,
+      status: "Approved",
+      bookingDate: { $lte: returnDate },
+      returnDate: { $gte: bookingDate },
+    }).lean();
+
+    const alreadyBookedQty = overlappingApproved.reduce((sum, item) => sum + (item.quantity || 1), 0);
+    const remainingQty = resource.quantity - alreadyBookedQty;
+
+    if (quantity > remainingQty) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            remainingQty <= 0
+              ? "No units are available for the selected dates."
+              : `Only ${remainingQty} unit(s) available for these dates.`,
+        },
+        { status: 409 }
+      );
     }
 
     const booking = await Booking.create({
-      bookingReference,
-      resource: resource._id,
-      requesterName: data.requesterName,
-      requesterEmail: data.requesterEmail,
-      requesterPhone: data.requesterPhone,
-      department: data.department,
-      purpose: data.purpose,
-      startDate: windowCheck.startDate,
-      endDate: windowCheck.endDate,
-      startTime: data.startTime,
-      endTime: data.endTime,
-      quantity: data.quantity,
+      resource: resourceId,
+      studentName,
+      quantity,
+      bookingDate,
+      returnDate,
+      purpose,
       status: "Pending",
-      expectedReturnDate: windowCheck.endDT,
-    });
-
-    await UsageHistory.create({
-      action: "BOOKING_CREATED",
-      entityType: "Booking",
-      resource: resource._id,
-      booking: booking._id,
-      actor: data.requesterName,
-      referenceCode: booking.bookingReference,
-      resourceName: resource.name,
-      details: `${data.requesterName} (${data.department}) requested ${data.quantity} unit(s) of "${resource.name}" (${booking.bookingReference}).`,
     });
 
     const populated = await Booking.findById(booking._id)
-      .populate("resource", "name resourceCode category location image totalQuantity availableQuantity status")
+      .populate("resource", "name category location image quantity availabilityStatus")
       .lean();
 
-    return ok(populated, `Booking request ${booking.bookingReference} submitted`, 201);
+    return NextResponse.json(
+      { success: true, data: populated, message: "Booking request submitted." },
+      { status: 201 }
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to create booking";
-    return fail(message, 500);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

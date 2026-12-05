@@ -1,181 +1,132 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { connectDB } from "@/lib/db";
-import { ok, fail } from "@/lib/api-response";
-import { resourceUpdateSchema } from "@/lib/validators";
-import { computeResourceStatus } from "@/lib/availability";
 import Resource from "@/models/Resource";
 import Booking from "@/models/Booking";
-import UsageHistory from "@/models/UsageHistory";
+import { AVAILABILITY_STATUSES, RESOURCE_CATEGORIES } from "@/types";
 
 type RouteContext = { params: Promise<{ id: string }> };
 
+// GET /api/resources/[id]
 export async function GET(_request: NextRequest, context: RouteContext) {
   try {
     await connectDB();
     const { id } = await context.params;
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
-      return fail("Invalid resource ID", 400);
+      return NextResponse.json({ success: false, error: "Invalid resource ID." }, { status: 400 });
     }
 
     const resource = await Resource.findById(id).lean();
     if (!resource) {
-      return fail("Resource not found", 404);
+      return NextResponse.json({ success: false, error: "Resource not found." }, { status: 404 });
     }
 
-    const bookings = await Booking.find({ resource: id })
-      .sort({ startDate: -1 })
-      .limit(20)
-      .lean();
-
-    return ok({ ...resource, bookings });
+    return NextResponse.json({ success: true, data: resource });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to fetch resource";
-    return fail(message, 500);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
 
+// PUT /api/resources/[id]
 export async function PUT(request: NextRequest, context: RouteContext) {
   try {
     await connectDB();
     const { id } = await context.params;
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
-      return fail("Invalid resource ID", 400);
-    }
-
-    const existing = await Resource.findById(id);
-    if (!existing) {
-      return fail("Resource not found", 404);
+      return NextResponse.json({ success: false, error: "Invalid resource ID." }, { status: 400 });
     }
 
     const body = await request.json();
-    const parsed = resourceUpdateSchema.safeParse(body);
-    if (!parsed.success) {
-      return fail(parsed.error.issues[0]?.message || "Invalid update payload", 400, parsed.error.flatten());
-    }
+    const name = String(body.name || "").trim();
+    const category = String(body.category || "").trim();
+    const description = String(body.description || "").trim();
+    const image = String(body.image || "").trim();
+    const location = String(body.location || "").trim();
+    const quantity = Number(body.quantity);
+    const availabilityStatus = String(body.availabilityStatus || "Available").trim();
 
-    const data = parsed.data;
-
-    const issuedBookings = await Booking.find({
-      resource: id,
-      status: "Issued",
-    }).lean();
-
-    const currentlyOut = issuedBookings.reduce(
-      (sum, b) => sum + Math.max(0, (b.issuedQuantity || 0) - (b.returnedQuantity || 0)),
-      0
-    );
-
-    const nextTotal = data.totalQuantity ?? existing.totalQuantity;
-    if (nextTotal < currentlyOut) {
-      return fail(
-        `Cannot reduce total quantity to ${nextTotal} while ${currentlyOut} unit(s) are currently issued.`,
-        409
+    if (!name || !category || !description || !location || !image) {
+      return NextResponse.json(
+        { success: false, error: "All resource fields are required." },
+        { status: 400 }
       );
     }
 
-    if (data.resourceCode && data.resourceCode.toUpperCase() !== existing.resourceCode) {
-      const codeClash = await Resource.findOne({
-        resourceCode: data.resourceCode.toUpperCase(),
-        _id: { $ne: id },
-      }).lean();
-      if (codeClash) {
-        return fail(`Resource ID "${data.resourceCode.toUpperCase()}" is already in use.`, 409);
-      }
+    if (!RESOURCE_CATEGORIES.includes(category as (typeof RESOURCE_CATEGORIES)[number])) {
+      return NextResponse.json({ success: false, error: "Invalid category." }, { status: 400 });
     }
 
-    let nextAvailable = existing.availableQuantity;
-    if (data.availableQuantity !== undefined) {
-      nextAvailable = Math.min(nextTotal, Math.max(0, data.availableQuantity));
-    } else if (data.totalQuantity !== undefined) {
-      const delta = nextTotal - existing.totalQuantity;
-      nextAvailable = Math.min(nextTotal, Math.max(0, existing.availableQuantity + delta));
+    if (!Number.isInteger(quantity) || quantity < 1) {
+      return NextResponse.json(
+        { success: false, error: "Quantity must be a whole number of at least 1." },
+        { status: 400 }
+      );
     }
 
-    const nextStatus =
-      data.status === "Maintenance"
-        ? "Maintenance"
-        : computeResourceStatus(
-            nextAvailable,
-            nextTotal,
-            data.status ?? (existing.status === "Maintenance" ? "Available" : existing.status)
-          );
+    if (!AVAILABILITY_STATUSES.includes(availabilityStatus as (typeof AVAILABILITY_STATUSES)[number])) {
+      return NextResponse.json(
+        { success: false, error: "Invalid availability status." },
+        { status: 400 }
+      );
+    }
 
-    existing.resourceCode = data.resourceCode ? data.resourceCode.toUpperCase() : existing.resourceCode;
-    if (data.name !== undefined) existing.name = data.name;
-    if (data.category !== undefined) existing.category = data.category;
-    if (data.description !== undefined) existing.description = data.description;
-    if (data.image !== undefined) existing.image = data.image;
-    if (data.location !== undefined) existing.location = data.location;
-    existing.totalQuantity = nextTotal;
-    existing.availableQuantity = nextAvailable;
-    if (data.specifications !== undefined) existing.specifications = data.specifications;
-    if (data.usageInstructions !== undefined) existing.usageInstructions = data.usageInstructions;
-    if (data.maintenanceNotes !== undefined) existing.maintenanceNotes = data.maintenanceNotes;
-    existing.status = nextStatus;
+    const updated = await Resource.findByIdAndUpdate(
+      id,
+      { name, category, description, image, location, quantity, availabilityStatus },
+      { new: true, runValidators: true }
+    ).lean();
 
-    await existing.save();
+    if (!updated) {
+      return NextResponse.json({ success: false, error: "Resource not found." }, { status: 404 });
+    }
 
-    await UsageHistory.create({
-      action: "RESOURCE_UPDATED",
-      entityType: "Resource",
-      resource: existing._id,
-      actor: "CampusHub Coordinator",
-      referenceCode: existing.resourceCode,
-      resourceName: existing.name,
-      details: `Updated "${existing.name}" (${existing.resourceCode}) — Stock: ${existing.availableQuantity}/${existing.totalQuantity}, Status: ${existing.status}.`,
+    return NextResponse.json({
+      success: true,
+      data: updated,
+      message: "Resource updated successfully.",
     });
-
-    return ok(existing, "Resource updated successfully");
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to update resource";
-    return fail(message, 500);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
 
+// DELETE /api/resources/[id]
 export async function DELETE(_request: NextRequest, context: RouteContext) {
   try {
     await connectDB();
     const { id } = await context.params;
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
-      return fail("Invalid resource ID", 400);
+      return NextResponse.json({ success: false, error: "Invalid resource ID." }, { status: 400 });
     }
 
-    const existing = await Resource.findById(id);
-    if (!existing) {
-      return fail("Resource not found", 404);
-    }
-
-    const activeBookingsCount = await Booking.countDocuments({
+    const activeBookingCount = await Booking.countDocuments({
       resource: id,
-      status: { $in: ["Pending", "Approved", "Issued"] },
+      status: { $in: ["Pending", "Approved"] },
     });
 
-    if (activeBookingsCount > 0) {
-      return fail(
-        `Cannot delete "${existing.name}" because it has ${activeBookingsCount} active or pending booking(s). Resolve or cancel them first.`,
-        409
+    if (activeBookingCount > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Cannot delete this resource while it has Pending or Approved bookings.",
+        },
+        { status: 409 }
       );
     }
 
-    await UsageHistory.create({
-      action: "RESOURCE_DELETED",
-      entityType: "Resource",
-      resource: existing._id,
-      actor: "CampusHub Coordinator",
-      referenceCode: existing.resourceCode,
-      resourceName: existing.name,
-      details: `Removed "${existing.name}" (${existing.resourceCode}) from active inventory.`,
-    });
+    const deleted = await Resource.findByIdAndDelete(id).lean();
+    if (!deleted) {
+      return NextResponse.json({ success: false, error: "Resource not found." }, { status: 404 });
+    }
 
-    await Resource.findByIdAndDelete(id);
-
-    return ok({ deletedId: id }, "Resource deleted successfully");
+    return NextResponse.json({ success: true, message: "Resource deleted successfully." });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to delete resource";
-    return fail(message, 500);
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

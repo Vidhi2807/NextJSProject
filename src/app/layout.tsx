@@ -1,12 +1,11 @@
 import type { Metadata } from "next";
-import { Toaster } from "sonner";
-import AppShell from "@/components/layout/AppShell";
+import SidebarLayout from "@/components/SidebarLayout";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "CampusHub — Equipment & Resource Booking Management System",
+  title: "CampusHub — Equipment & Resource Booking System",
   description:
-    "Modern campus equipment, lab inventory, and facility reservation platform built by Vidhi Mandaliya.",
+    "A simple, student-built campus equipment and resource booking management system by Vidhi Mandaliya.",
 };
 
 export default function RootLayout({
@@ -20,13 +19,12 @@ export default function RootLayout({
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
-          href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
           rel="stylesheet"
         />
       </head>
-      <body className="font-sans antialiased bg-canvas text-slate-900">
-        <AppShell>{children}</AppShell>
-        <Toaster position="top-right" richColors closeButton />
+      <body className="font-sans antialiased bg-slate-50 text-slate-900">
+        <SidebarLayout>{children}</SidebarLayout>
       </body>
     </html>
   );
